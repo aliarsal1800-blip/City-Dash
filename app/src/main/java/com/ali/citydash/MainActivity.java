@@ -11,6 +11,7 @@ import android.content.pm.ResolveInfo;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.location.Location;
 import android.location.LocationManager;
@@ -28,9 +29,13 @@ import android.os.SystemClock;
 import android.provider.Settings;
 import android.speech.tts.TextToSpeech;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.View;
 import android.widget.EditText;
+import android.widget.BaseAdapter;
+import android.widget.GridView;
 import android.widget.ImageView;
+import android.view.ViewGroup;
 import android.widget.LinearLayout;
 import android.widget.SeekBar;
 import android.widget.TextView;
@@ -50,8 +55,8 @@ import java.util.Locale;
 import java.util.Scanner;
 
 public class MainActivity extends Activity {
-    private static final int BG = Color.parseColor("#0E1119");
-    private static final int CARD = Color.parseColor("#232838");
+    private static final int BG = Color.parseColor("#05060B");
+    private static final int CARD = Color.parseColor("#CC121624");
     private static final int ACCENT = Color.parseColor("#E5533D");
     private static final int GREY = Color.parseColor("#9AA0B4");
     private static final int PICK_PHOTO = 1;
@@ -63,10 +68,11 @@ public class MainActivity extends Activity {
     private TextToSpeech tts;
     private MediaController player;
     private TextView clock, welcome, drive, date, temp, song, artist, playButton;
-    private ImageView carPhoto;
+    private CarStage carPhoto;
     private SeekBar progress, volume;
     private long lastWeather = 0;
     private boolean dragging = false;
+    private boolean voiceReady = false, speakWaiting = false;
 
     private final Runnable tick = new Runnable() {
         @Override public void run() {
@@ -81,15 +87,69 @@ public class MainActivity extends Activity {
         setContentView(buildScreen());
         loadPhoto();
         if (Build.VERSION.SDK_INT >= 23) {
-            requestPermissions(new String[]{Manifest.permission.ACCESS_COARSE_LOCATION}, 2);
+            requestPermissions(new String[]{Manifest.permission.ACCESS_COARSE_LOCATION,
+                    Manifest.permission.RECORD_AUDIO}, 2);
         }
         tts = new TextToSpeech(this, status -> {
-            if (status == TextToSpeech.SUCCESS && !welcomed) {
-                welcomed = true;
-                tts.setLanguage(Locale.US);
-                tts.speak(greeting(), TextToSpeech.QUEUE_FLUSH, null, "welcome");
-            }
+            if (status != TextToSpeech.SUCCESS) return;
+            tts.setLanguage(Locale.US);
+            voiceReady = true;
+            if (speakWaiting) speak();
         });
+        if (!welcomed) {
+            welcomed = true;
+            showIntro();
+        }
+    }
+
+    private static final String DEFAULT_MESSAGE = "Welcome aboard Honda Airline, {name}. "
+            + "Please fasten your seatbelt. We're ready to take off.";
+
+    private String message() {
+        return prefs.getString("message", DEFAULT_MESSAGE).replace("{name}", driverName());
+    }
+
+    private void speak() {
+        speakWaiting = !voiceReady;
+        if (voiceReady) tts.speak(message(), TextToSpeech.QUEUE_FLUSH, null, "welcome");
+    }
+
+    private void showIntro() {
+        // The welcome uses the studio picture, where the headlights can flash.
+        boolean studio = prefs.getString("photo", null) == null && prefs.getInt("view", 0) < 2;
+        Drawable car = studio ? getResources().getDrawable(R.drawable.car_front) : carPhoto.getDrawable();
+        addContentView(new Intro(this, car, studio || carPhoto.headlights,
+                        "Welcome aboard, " + driverName(), message(), this::speak),
+                new ViewGroup.LayoutParams(-1, -1));
+    }
+
+    private void chooseMessage() {
+        String[] choices = {DEFAULT_MESSAGE,
+                "Welcome back, {name}. All systems are ready.",
+                "Assalam o alaikum, {name}. Drive safe.",
+                "Write my own…"};
+        String[] shown = new String[choices.length];
+        for (int i = 0; i < choices.length; i++) shown[i] = choices[i].replace("{name}", driverName());
+        new AlertDialog.Builder(this).setTitle("What my car says")
+                .setItems(shown, (dialog, i) -> {
+                    if (i < choices.length - 1) saveMessage(choices[i]);
+                    else writeMessage();
+                }).show();
+    }
+
+    private void writeMessage() {
+        EditText input = new EditText(this);
+        input.setText(prefs.getString("message", DEFAULT_MESSAGE));
+        new AlertDialog.Builder(this).setTitle("Write it ({name} adds your name)").setView(input)
+                .setPositiveButton("Save", (dialog, i) ->
+                        saveMessage(input.getText().toString().trim()))
+                .show();
+    }
+
+    private void saveMessage(String text) {
+        if (text.isEmpty()) return;
+        prefs.edit().putString("message", text).apply();
+        speak();
     }
 
     @Override protected void onResume() {
@@ -98,11 +158,13 @@ public class MainActivity extends Activity {
                 View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
                         | View.SYSTEM_UI_FLAG_FULLSCREEN
                         | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION);
+        carPhoto.startListening();
         handler.post(tick);
     }
 
     @Override protected void onPause() {
         handler.removeCallbacks(tick);
+        carPhoto.stopListening();
         super.onPause();
     }
 
@@ -119,7 +181,7 @@ public class MainActivity extends Activity {
 
     private View buildScreen() {
         LinearLayout root = box(LinearLayout.HORIZONTAL);
-        root.setBackgroundColor(BG);
+        root.setBackground(new Backdrop());
         root.setPadding(dp(8), dp(8), dp(8), dp(8));
 
         LinearLayout side = card();
@@ -129,8 +191,8 @@ public class MainActivity extends Activity {
         side.addView(clock);
         side.addView(button("🧭\nMaps", v -> openMaps()), weighted());
         side.addView(button("🎵\nMusic", v -> openMusic()), weighted());
-        side.addView(button("📞\nPhone", v -> open(new Intent(Intent.ACTION_DIAL))), weighted());
-        side.addView(button("▦\nApps", v -> showApps()), weighted());
+        side.addView(button("📞\nPhone", v -> openPhone()), weighted());
+        side.addView(button("▦\nApps", v -> showApps(null)), weighted());
         side.addView(button("⚙\nSetup", v -> showSetup()), weighted());
         root.addView(side, new LinearLayout.LayoutParams(dp(80), -1));
 
@@ -146,7 +208,7 @@ public class MainActivity extends Activity {
         model.setGravity(Gravity.CENTER);
         middle.addView(model);
 
-        carPhoto = new ImageView(this);
+        carPhoto = new CarStage(this);
         carPhoto.setScaleType(ImageView.ScaleType.FIT_CENTER);
         carPhoto.setOnClickListener(v -> chooseColour());
         middle.addView(carPhoto, weighted());
@@ -171,6 +233,7 @@ public class MainActivity extends Activity {
         song.setSingleLine(true);
         artist = text("Tap Setup to allow music controls", 13, GREY);
         artist.setSingleLine(true);
+        song.setOnClickListener(v -> openMusic());
         music.addView(song);
         music.addView(artist);
 
@@ -188,11 +251,13 @@ public class MainActivity extends Activity {
         LinearLayout controls = box(LinearLayout.HORIZONTAL);
         controls.addView(button("⏮", v -> {
             if (player != null) player.getTransportControls().skipToPrevious();
+            else mediaKey(KeyEvent.KEYCODE_MEDIA_PREVIOUS);
         }), new LinearLayout.LayoutParams(0, dp(56), 1));
         playButton = button("▶", v -> togglePlay());
         controls.addView(playButton, new LinearLayout.LayoutParams(0, dp(56), 1));
         controls.addView(button("⏭", v -> {
             if (player != null) player.getTransportControls().skipToNext();
+            else mediaKey(KeyEvent.KEYCODE_MEDIA_NEXT);
         }), new LinearLayout.LayoutParams(0, dp(56), 1));
         music.addView(controls);
 
@@ -247,6 +312,7 @@ public class MainActivity extends Activity {
                     manager.getActiveSessions(new ComponentName(this, MediaListener.class));
             if (!list.isEmpty()) player = list.get(0);
         } catch (SecurityException e) {
+            carPhoto.playing = ((AudioManager) getSystemService(AUDIO_SERVICE)).isMusicActive();
             return; // Music access not allowed yet.
         }
         MediaMetadata data = player == null ? null : player.getMetadata();
@@ -254,6 +320,7 @@ public class MainActivity extends Activity {
         song.setText(data == null ? "Nothing playing" : data.getString(MediaMetadata.METADATA_KEY_TITLE));
         artist.setText(data == null ? "" : data.getString(MediaMetadata.METADATA_KEY_ARTIST));
         boolean playing = state != null && state.getState() == PlaybackState.STATE_PLAYING;
+        carPhoto.playing = playing;
         playButton.setText(playing ? "⏸" : "▶");
         if (!dragging && data != null && state != null) {
             long position = state.getPosition();
@@ -268,7 +335,13 @@ public class MainActivity extends Activity {
 
     private void togglePlay() {
         if (player == null) {
-            openMusic();
+            AudioManager audio = (AudioManager) getSystemService(AUDIO_SERVICE);
+            boolean wasPlaying = audio.isMusicActive();
+            mediaKey(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE);
+            // If nothing answered, open the music app.
+            handler.postDelayed(() -> {
+                if (!wasPlaying && !audio.isMusicActive()) openMusic();
+            }, 1500);
             return;
         }
         PlaybackState state = player.getPlaybackState();
@@ -324,46 +397,132 @@ public class MainActivity extends Activity {
         }
     }
 
+    private static final String[] MUSIC_APPS = {"com.spotify.music", "com.spotify.tv.android",
+            "com.google.android.apps.youtube.music", "com.google.android.youtube.tvmusic",
+            "com.google.android.youtube", "com.google.android.youtube.tv"};
+    private static final String[] MAP_APPS = {"com.google.android.apps.maps", "com.waze"};
+
+    /** Opens a phone or TV app. False if it is not installed. */
+    private boolean launch(String name) {
+        if (name == null) return false;
+        PackageManager pm = getPackageManager();
+        Intent intent = pm.getLaunchIntentForPackage(name);
+        if (intent == null) intent = pm.getLeanbackLaunchIntentForPackage(name);
+        if (intent == null) return false;
+        open(intent);
+        return true;
+    }
+
+    /** Opens the chosen app, else a well-known one, else asks which app to use. */
+    private void openFavourite(String key, String[] known) {
+        if (launch(prefs.getString(key, null))) return;
+        for (String name : known) {
+            if (launch(name)) return;
+        }
+        showApps(key);
+    }
+
     private void openMaps() {
-        Intent maps = getPackageManager().getLaunchIntentForPackage("com.google.android.apps.maps");
-        open(maps != null ? maps : new Intent(Intent.ACTION_VIEW, Uri.parse("geo:0,0")));
+        openFavourite("maps", MAP_APPS);
     }
 
     private void openMusic() {
-        open(Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_MUSIC));
+        openFavourite("music", MUSIC_APPS);
     }
 
-    private void showApps() {
+    private void openPhone() {
+        Intent dial = new Intent(Intent.ACTION_DIAL);
+        if (dial.resolveActivity(getPackageManager()) != null) open(dial);
+        else tell("This screen has no phone app. Make calls from your phone over Bluetooth.");
+    }
+
+    private void tell(String text) {
+        new AlertDialog.Builder(this).setMessage(text).setPositiveButton("OK", null).show();
+    }
+
+    /** Works with most players even without music access. */
+    private void mediaKey(int code) {
+        AudioManager audio = (AudioManager) getSystemService(AUDIO_SERVICE);
+        audio.dispatchMediaKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, code));
+        audio.dispatchMediaKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, code));
+    }
+
+    /** Phone apps and TV apps, shown as a grid of icons. */
+    private void showApps(String saveAs) {
         PackageManager pm = getPackageManager();
-        Intent main = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
-        List<ResolveInfo> apps = pm.queryIntentActivities(main, 0);
+        List<ResolveInfo> apps = new ArrayList<>();
+        List<String> seen = new ArrayList<>();
+        for (String category : new String[]{Intent.CATEGORY_LAUNCHER, "android.intent.category.LEANBACK_LAUNCHER"}) {
+            Intent main = new Intent(Intent.ACTION_MAIN).addCategory(category);
+            for (ResolveInfo app : pm.queryIntentActivities(main, 0)) {
+                String name = app.activityInfo.packageName;
+                if (!seen.contains(name) && !name.equals(getPackageName())) {
+                    seen.add(name);
+                    apps.add(app);
+                }
+            }
+        }
         Collections.sort(apps, new ResolveInfo.DisplayNameComparator(pm));
-        List<String> names = new ArrayList<>();
-        for (ResolveInfo app : apps) names.add(app.loadLabel(pm).toString());
-        new AlertDialog.Builder(this).setTitle("Apps")
-                .setItems(names.toArray(new String[0]), (dialog, i) -> {
-                    Intent launch = pm.getLaunchIntentForPackage(apps.get(i).activityInfo.packageName);
-                    if (launch != null) open(launch);
-                }).show();
+        GridView grid = new GridView(this);
+        grid.setNumColumns(5);
+        grid.setVerticalSpacing(dp(12));
+        grid.setPadding(dp(12), dp(12), dp(12), dp(12));
+        grid.setAdapter(new BaseAdapter() {
+            @Override public int getCount() { return apps.size(); }
+            @Override public Object getItem(int i) { return apps.get(i); }
+            @Override public long getItemId(int i) { return i; }
+            @Override public View getView(int i, View old, ViewGroup parent) {
+                LinearLayout cell = box(LinearLayout.VERTICAL);
+                cell.setGravity(Gravity.CENTER);
+                ImageView icon = new ImageView(MainActivity.this);
+                icon.setImageDrawable(apps.get(i).loadIcon(pm));
+                cell.addView(icon, new LinearLayout.LayoutParams(dp(52), dp(52)));
+                TextView label = centered(apps.get(i).loadLabel(pm).toString(), 12, Color.WHITE);
+                label.setSingleLine(true);
+                cell.addView(label);
+                return cell;
+            }
+        });
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle(saveAs == null ? "Apps" : "Choose your " + saveAs + " app")
+                .setView(grid).show();
+        grid.setOnItemClickListener((parent, view, i, id) -> {
+            dialog.dismiss();
+            if (saveAs != null) {
+                prefs.edit().putString(saveAs, apps.get(i).activityInfo.packageName).apply();
+            }
+            Intent launch = new Intent(Intent.ACTION_MAIN).setClassName(
+                    apps.get(i).activityInfo.packageName, apps.get(i).activityInfo.name);
+            open(launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        });
     }
 
     private void showSetup() {
         String[] items = {"Change my name", "Car picture", "Use another photo (optional)", "Allow music controls",
-                "Set as home screen", "Android settings"};
+                "Set as home screen", "Android settings",
+                "What my car says", "Replay welcome", "Change music app", "Change maps app"};
         new AlertDialog.Builder(this).setTitle("Setup").setItems(items, (dialog, i) -> {
             if (i == 0) changeName();
             if (i == 1) chooseColour();
             if (i == 2) pickPhoto();
-            if (i == 3) open(new Intent("android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS"));
+            if (i == 3) {
+                Intent access = new Intent("android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS");
+                if (access.resolveActivity(getPackageManager()) != null) open(access);
+                else tell("This screen doesn't offer music access, so song names won't show. "
+                        + "The play and skip buttons can still work.");
+            }
             if (i == 4) open(new Intent(Settings.ACTION_HOME_SETTINGS));
             if (i == 5) open(new Intent(Settings.ACTION_SETTINGS));
+            if (i == 6) chooseMessage();
+            if (i == 7) showIntro();
+            if (i == 8) showApps("music");
+            if (i == 9) showApps("maps");
         }).show();
     }
 
     private void chooseColour() {
         List<String> choices = new ArrayList<>();
-        choices.add("My City (front)");
-        choices.add("My City (rear)");
+        choices.add("My City 360° (drag to spin)");
+        choices.add("Studio picture");
         for (String name : CarPicture.NAMES) choices.add(name + " drawing");
         new AlertDialog.Builder(this).setTitle("Car picture")
                 .setItems(choices.toArray(new String[0]), (dialog, i) -> {
@@ -401,6 +560,8 @@ public class MainActivity extends Activity {
     }
 
     private void loadPhoto() {
+        carPhoto.headlights = false;
+        carPhoto.setSpin(false);
         String saved = prefs.getString("photo", null);
         if (saved != null) {
             try (InputStream in = getContentResolver().openInputStream(Uri.parse(saved))) {
@@ -414,8 +575,9 @@ public class MainActivity extends Activity {
             }
         }
         int view = prefs.getInt("view", 0);
-        if (view == 0) carPhoto.setImageResource(R.drawable.car_front);
-        else if (view == 1) carPhoto.setImageResource(R.drawable.car_rear);
+        carPhoto.headlights = view == 1;
+        if (view == 0) carPhoto.setSpin(true);
+        else if (view == 1) carPhoto.setImageResource(R.drawable.car_front);
         else carPhoto.setImageBitmap(CarPicture.draw(view - 2));
     }
 
